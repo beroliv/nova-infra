@@ -72,7 +72,7 @@ Die Basis-Paketmenge lautet:
 
 ```text
 bind9-dnsutils ca-certificates curl git gnupg iproute2 iptables iputils-ping
-jq nftables procps rsync sudo unattended-upgrades unzip wireguard-tools
+jq nftables procps python3 rsync sudo unattended-upgrades unzip wireguard-tools
 xz-utils
 ```
 
@@ -234,3 +234,56 @@ Vor einem Commit kann die Syntax der produktiven Shell-Dateien geprüft werden:
 bash -n install.sh lib/phase1.sh lib/phase2.sh lib/phase3.sh \
   lib/phase4b.sh lib/phase4c.sh scripts/dyndns-update.sh
 ```
+
+## Betrieb mit infractl
+
+Nach einem vollständigen Installer-Lauf öffnet `infractl` ein nummeriertes Menü
+wie `vwctl`. Es bietet Status, Recovery-Prüfung, Recovery-Synchronisierung,
+Docker-Updates über `dup` und das vorhandene Vaultwarden-Menü. Benötigte Rechte
+holt der Befehl selbst über `sudo`; der Benutzer muss kein `sudo` voranstellen.
+Die bestehende passwortlose sudo-Konfiguration von `admin` bleibt maßgeblich.
+Die MOTD-Menühinweise werden erst nach funktionaler Erprobung ergänzt.
+
+Für direkte Aufrufe stehen zur Verfügung:
+
+```shell
+infractl status
+infractl recovery-check
+infractl recovery-sync
+infractl update
+infractl vaultwarden
+```
+
+`recovery-check` prüft die Anwesenheit eines eindeutig erkannten ext4-Mediums
+`INFRA-RECOVERY` und vergleicht diese lokalen Dateien mit dem Stick:
+
+| Lokale Datei | Datei auf INFRA-RECOVERY |
+| --- | --- |
+| `/opt/adguard/conf/AdGuardHome.yaml` | `backup/adguard/AdGuardHome.yaml` |
+| `/opt/wg-easy/data/wg0.conf` | `backup/wg-easy/wg0.conf` |
+| `/opt/wg-easy/data/wg-easy.db` | `backup/wg-easy/wg-easy.db` |
+
+Die Prüfung schreibt keine Recovery-Dateien. Rückgabewert `0` bedeutet aktuell,
+`3` bedeutet fehlende oder geänderte Zieldateien und `1` einen Fehler, etwa einen
+fehlenden Stick oder eine fehlende lokale Quelldatei. Dateiinhalte und Secrets
+werden nicht ausgegeben. SQLite wird über ein konsistentes Online-Backup samt
+bestätigter WAL-Daten gelesen und anhand des logischen SQL-Inhalts verglichen.
+
+`recovery-sync` schreibt ausschließlich geänderte Dateien vom laufenden System
+auf den Stick, niemals in Gegenrichtung. Alle Quellen und Ziele werden vor dem
+ersten Schreibzugriff geprüft. Einzelne Dateien werden atomar mit Modus `0600`
+ersetzt; die drei Dateien bilden keine gemeinsame Transaktion. Bei einem Fehler
+kann der Abgleich erneut ausgeführt werden. Währenddessen sollten keine
+WireGuard-Clients bearbeitet werden, damit Konfiguration und Datenbank denselben
+fachlichen Stand abbilden. Vaultwarden-Backups verbleiben bei `vwctl`.
+
+Ein nicht gemounteter Stick wird nur für die Dauer des Befehls eingehängt:
+read-only bei Prüfung, read-write bei Synchronisierung. Vorhandene Mounts werden
+nicht umkonfiguriert; ein read-only Mount verhindert die Synchronisierung.
+Mehrdeutige Labels, falsche Dateisysteme, Symlinks und abweichende Dateisysteme
+unterhalb des Mounts führen zum Abbruch. Der Stick enthält nach dem Sync auch
+private WireGuard-Schlüssel und ist entsprechend geschützt aufzubewahren.
+
+Die vorhandene Installer-Recovery bleibt unverändert: wg-easy-Clients werden
+nach einem Neuaufbau weiterhin neu erstellt. Die zusätzliche WireGuard-Sicherung
+ist derzeit für einen gezielten manuellen Restore bestimmt.

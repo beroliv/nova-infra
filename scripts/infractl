@@ -1,0 +1,263 @@
+#!/usr/bin/python3
+"""Nova operations menu and explicit, one-way recovery synchronization."""
+
+import argparse
+from contextlib import closing, contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+LABEL = "INFRA-RECOVERY"
+# SQL means wg-easy's SQLite state, not a Vaultwarden backup generation.
+ARTIFACTS = (
+    (Path('/opt/adguard/conf/AdGuardHome.yaml'), 'backup/adguard/AdGuardHome.yaml', False),
+    (Path('/opt/wg-easy/data/wg0.conf'), 'backup/wg-easy/wg0.conf', False),
+    (Path('/opt/wg-easy/data/wg-easy.db'), 'backup/wg-easy/wg-easy.db', True),
+)
+
+
+class RecoveryError(Exception):
+    pass
+
+
+def run(*args):
+    return subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE).stdout.strip()
+
+
+def safe_path(path):
+    """Reject symlinks in every component, including dangling links."""
+    for part in (path, *path.parents):
+        if part.is_symlink():
+            raise RecoveryError('Unsafe symlink in recovery or source path.')
+    if path.exists() and not (path.is_file() or path.is_dir()):
+        raise RecoveryError('Unsafe special file in recovery or source path.')
+
+
+@contextmanager
+def recovery_medium(write=False):
+    result = subprocess.run(['blkid', '-t', f'LABEL={LABEL}', '-o', 'device'],
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode not in (0, 2):
+        raise RecoveryError('Recovery device discovery failed.')
+    devices = result.stdout.splitlines()
+    if not devices:
+        raise RecoveryError('INFRA-RECOVERY is absent; connect the recovery stick.')
+    if len(devices) != 1:
+        raise RecoveryError('Multiple INFRA-RECOVERY devices; refusing ambiguous media.')
+    device = devices[0]
+    uuid = run('blkid', '-s', 'UUID', '-o', 'value', '--', device)
+    if not uuid or run('blkid', '-s', 'TYPE', '-o', 'value', '--', device) != 'ext4':
+        raise RecoveryError('Recovery medium must be ext4 with a UUID.')
+    mounts = subprocess.run(['findmnt', '-J', '-S', f'UUID={uuid}', '-o',
+                             'TARGET,UUID,FSTYPE,OPTIONS'], text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if mounts.returncode not in (0, 1):
+        raise RecoveryError('Recovery mount discovery failed.')
+    entries = json.loads(mounts.stdout).get('filesystems', []) if mounts.stdout.strip() else []
+    if len(entries) > 1:
+        raise RecoveryError('Recovery medium has multiple mounts; refusing ambiguity.')
+    owned = None
+    mounted = False
+    try:
+        if entries:
+            entry = entries[0]
+            root = Path(entry['target'])
+        else:
+            owned = Path(tempfile.mkdtemp(prefix='infractl-recovery.', dir='/run'))
+            root = owned
+            run('mount', '-o', ('rw' if write else 'ro') + ',nosuid,nodev,noexec', '--', device, str(root))
+            mounted = True
+            entry = json.loads(run('findmnt', '-J', '-M', str(root), '-o',
+                                   'TARGET,UUID,FSTYPE,OPTIONS'))['filesystems'][0]
+        safe_path(root)
+        options = entry['options'].split(',')
+        if not root.is_dir() or entry['uuid'] != uuid or entry['fstype'] != 'ext4':
+            raise RecoveryError('Recovery mount failed UUID/filesystem validation.')
+        if write and 'rw' not in options:
+            raise RecoveryError('Recovery stick is read-only; mount it writable before sync.')
+        if owned and not write and 'ro' not in options:
+            raise RecoveryError('Temporary recovery check mount is not read-only.')
+        print(f'[OK] {LABEL} present ({"writable" if "rw" in options else "read-only"}).')
+        yield root
+    finally:
+        if mounted:
+            # Do not remove the mount directory if unmount fails.
+            run('umount', '--', str(owned))
+        if owned:
+            owned.rmdir()
+
+
+def sqlite_snapshot(source, target):
+    # SQLite's online backup includes committed WAL contents without stopping wg-easy.
+    with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True, timeout=10)) as src:
+        with closing(sqlite3.connect(target)) as dst:
+            src.backup(dst)
+            dst.execute('PRAGMA journal_mode=DELETE')
+            if dst.execute('PRAGMA quick_check').fetchone() != ('ok',):
+                raise RecoveryError('SQLite integrity check failed.')
+
+
+def fingerprint(path, database):
+    digest = hashlib.sha256()
+    if database:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1',
+                                     uri=True, timeout=10)) as db:
+            # A logical comparison ignores SQLite page layout and backup timestamps.
+            with closing(sqlite3.connect(':memory:')) as snapshot:
+                db.backup(snapshot)
+                for pragma in ('user_version', 'application_id'):
+                    digest.update(str(snapshot.execute(f'PRAGMA {pragma}').fetchone()[0]).encode())
+                    digest.update(b'\n')
+                for line in snapshot.iterdump():
+                    digest.update(line.encode('utf-8'))
+                    digest.update(b'\n')
+    else:
+        with path.open('rb') as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                digest.update(chunk)
+    return digest.digest()
+
+
+def validate_target(root, target):
+    safe_path(target)
+    if target.exists() and not target.is_file():
+        raise RecoveryError('Recovery artifact is not a regular file.')
+    for parent in target.parents:
+        if parent == root:
+            break
+        if parent.exists() and not parent.is_dir():
+            raise RecoveryError('Recovery parent is not a directory.')
+    existing = target
+    while not existing.exists():
+        existing = existing.parent
+    if existing.stat().st_dev != root.stat().st_dev:
+        raise RecoveryError('Recovery artifact crosses a filesystem boundary.')
+
+
+def sync_artifacts(root, staging, write=False):
+    prepared = []
+    # Prepare every source before changing any recovery file.
+    for index, (source, relative, database) in enumerate(ARTIFACTS):
+        safe_path(source)
+        if not source.is_file() or source.stat().st_size == 0:
+            raise RecoveryError(f'Missing or empty local artifact: {source}. No sync performed.')
+        staged = staging / str(index)
+        if database:
+            sqlite_snapshot(source, staged)
+        else:
+            shutil.copyfile(source, staged)
+        target = root / relative
+        validate_target(root, target)
+        if database and any(Path(str(target) + suffix).exists() or
+                            Path(str(target) + suffix).is_symlink()
+                            for suffix in ('-wal', '-shm', '-journal')):
+            raise RecoveryError('Recovery SQLite target has live sidecars; close it before sync.')
+        changed = not target.exists() or fingerprint(staged, database) != fingerprint(target, database)
+        prepared.append((staged, target, relative, changed))
+    stale = False
+    for staged, target, relative, changed in prepared:
+        if not changed:
+            print(f'[CURRENT] {relative}')
+            continue
+        stale = True
+        if not write:
+            print(f'[STALE] {relative}')
+            continue
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        validate_target(root, target)
+        descriptor, candidate = tempfile.mkstemp(prefix='.infractl-', dir=target.parent)
+        try:
+            with os.fdopen(descriptor, 'wb') as output, staged.open('rb') as source:
+                shutil.copyfileobj(source, output)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(candidate, target)
+            directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if os.path.exists(candidate):
+                os.unlink(candidate)
+        print(f'[SYNCED] {relative}')
+    return 3 if stale and not write else 0
+
+
+def recovery(write=False):
+    # Serialize check/sync, including mount ownership and target replacement.
+    descriptor = os.open('/run/infractl-recovery.lock',
+                         os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with recovery_medium(write) as root:
+            with tempfile.TemporaryDirectory(prefix='infractl-snapshot.', dir='/run') as staging:
+                return sync_artifacts(root, Path(staging), write)
+
+
+def execute(command):
+    try:
+        if command == 'recovery-check':
+            return recovery()
+        if command == 'recovery-sync':
+            return recovery(True)
+        programs = {'status': '/usr/local/bin/motd', 'update': '/usr/local/bin/dup',
+                    'vaultwarden': '/usr/local/bin/vwctl'}
+        return subprocess.call([programs[command]])
+    except (RecoveryError, OSError, sqlite3.Error, subprocess.CalledProcessError,
+            ValueError, KeyError, IndexError) as error:
+        # Never echo subprocess output, SQL, keys, or configuration contents.
+        message = str(error) if isinstance(error, RecoveryError) else type(error).__name__
+        print(f'[ERROR] {message}', file=sys.stderr)
+        return 1
+
+
+def menu():
+    commands = {'1': 'status', '2': 'recovery-check', '3': 'recovery-sync',
+                '4': 'update', '5': 'vaultwarden'}
+    while True:
+        print('\nNova Infrastructure\n\n1) Status\n2) Recovery-Stick prüfen\n'
+              '3) Geänderte Recovery-Dateien synchronisieren\n4) Docker-Stacks aktualisieren\n'
+              '5) Vaultwarden-Menü\n0) Beenden\n')
+        try:
+            choice = input('Auswahl: ').strip()
+            if choice == '0':
+                return 0
+            if choice not in commands:
+                print('Ungültige Auswahl.')
+                continue
+            if choice in ('3', '4') and input('Fortfahren? [j/N]: ').lower() != 'j':
+                continue
+            result = execute(commands[choice])
+            if result:
+                print(f'Befehl beendet mit Status {result}.')
+            input('\nEnter zum Fortfahren ...')
+        except EOFError:
+            return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', nargs='?', default='menu',
+                        choices=['menu', 'status', 'recovery-check', 'recovery-sync',
+                                 'update', 'vaultwarden'])
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        os.execvp('sudo', ['sudo', '--', str(Path(__file__).resolve()), *sys.argv[1:]])
+    os.umask(0o077)
+    return menu() if args.command == 'menu' else execute(args.command)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

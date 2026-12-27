@@ -1443,9 +1443,13 @@ CA-Schlüsselmaterial dürfen niemals im Git-Repository gespeichert werden.
 
 ### 11.7 WireGuard nach Disaster Recovery
 
-Bestehende private WireGuard-Client-Keys und Preshared Keys werden bewusst nicht
-als Teil des Nova-Disaster-Recovery gesichert. Nach einem vollständigen Neuaufbau
-werden benötigte WireGuard-Clients neu erzeugt und verteilt.
+Der Installer stellt private WireGuard-Client-Keys und Preshared Keys nicht
+automatisch wieder her. `infractl recovery-sync` kann den vollständigen
+wg-easy-SQLite-Zustand und `wg0.conf` als geschützte Dateien unter
+`INFRA-RECOVERY/backup/wg-easy/` sichern; diese enthalten private Schlüssel
+und sind derzeit ausschließlich für einen gezielten manuellen Restore bestimmt.
+Nach einem vollständigen Neuaufbau werden benötigte WireGuard-Clients neu
+erzeugt und verteilt.
 
 Die Neuerzeugung erfolgt über wg-easy; ein Restore der früheren PiVPN-
 Clientverwaltung ist nicht vorgesehen.

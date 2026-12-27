@@ -15,6 +15,7 @@ readonly -a NOVA_PHASE2_BASE_PACKAGES=(
   "jq"
   "nftables"
   "procps"
+  "python3"
   "rsync"
   "sudo"
   "unattended-upgrades"
