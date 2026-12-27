@@ -120,6 +120,18 @@ for svc in unattended-upgrades dyndns.timer syncthing@admin; do
   fi
 done
 
+# ---------- USB backup ----------
+# infra: vaultwarden-usb-column-v1
+# Compatibility marker retained for installed appliance MOTD wrappers.
+# The optional helper reads cached status only; no USB probing at login.
+USB_STATUS_HELPER=/usr/local/libexec/vaultwarden-appliance-usb-status
+if [ -x "$USB_STATUS_HELPER" ]; then
+  USB_STATUS_OUTPUT="$("$USB_STATUS_HELPER" compact 2>/dev/null)" || USB_STATUS_OUTPUT=""
+  if [ -n "$USB_STATUS_OUTPUT" ]; then
+    printf '\n%s\n' "$USB_STATUS_OUTPUT"
+  fi
+fi
+
 # ---------- docker ----------
 if have_cmd docker; then
   echo

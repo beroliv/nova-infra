@@ -199,7 +199,12 @@ nur die fehlenden Variablennamen werden gemeldet.
 Phase 10 installiert das vorhandene Repository-Skript `10-infra-status` als
 `/etc/update-motd.d/10-infra-status`. Es zeigt die vier relevanten nativen
 Dienste sowie den Zustand der sechs erwarteten Docker-Container einschließlich
-gestoppter oder nicht vorhandener Container.
+gestoppter oder nicht vorhandener Container. Der kompakte USB-Backupblock der
+Vaultwarden-Appliance steht zwischen `Services` und `Docker`. Die Nova-Vorlage
+enthält deren kompatiblen Integrationsblock bereits selbst; dadurch bleibt die
+Position bei Installer-Wiederholungen erhalten und die separate Appliance-MOTD
+zeigt den Block nicht nochmals am Ende an. Inhalt und USB-Statuslogik stammen
+weiterhin vom Appliance-Helper.
 
 Phase 11 aktiviert Debian-Standardmechanismen für automatische Paket- und
 Sicherheitsupdates. Dafür werden `unattended-upgrades.service` sowie die
