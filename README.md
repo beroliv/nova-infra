@@ -71,9 +71,9 @@ folgende Schritte aus:
 Die Basis-Paketmenge lautet:
 
 ```text
-bind9-dnsutils ca-certificates curl git gnupg iproute2 iptables iputils-ping
-jq nftables procps python3 rsync sudo unattended-upgrades unzip wireguard-tools
-xz-utils
+bind9-dnsutils ca-certificates curl e2fsprogs git gnupg iproute2 iptables iputils-ping
+jq nftables procps python3 rsync sudo unattended-upgrades unzip util-linux
+wireguard-tools xz-utils
 ```
 
 Phase 2 legt keine DNS-Konfiguration an, ändert weder Resolver noch
@@ -250,6 +250,7 @@ Für direkte Aufrufe stehen zur Verfügung:
 infractl status
 infractl recovery-check
 infractl recovery-sync
+infractl recovery-create
 infractl update
 infractl vaultwarden
 ```
@@ -262,6 +263,9 @@ infractl vaultwarden
 | `/opt/adguard/conf/AdGuardHome.yaml` | `backup/adguard/AdGuardHome.yaml` |
 | `/opt/wg-easy/data/wg0.conf` | `backup/wg-easy/wg0.conf` |
 | `/opt/wg-easy/data/wg-easy.db` | `backup/wg-easy/wg-easy.db` |
+| `/opt/nova-bootstrap/secrets.env` | `secrets/secrets.env` |
+| `/home/admin/.local/state/syncthing/{config.xml,cert.pem,key.pem}` | `backup/syncthing/` mit gleichen Dateinamen |
+| `/opt/vaultwarden/data/caddy/data/caddy/pki/authorities/local/{root.crt,root.key,intermediate.crt,intermediate.key}` | `backup/caddy/pki/authorities/local/` mit gleichen Dateinamen |
 
 Die Prüfung schreibt keine Recovery-Dateien. Rückgabewert `0` bedeutet aktuell,
 `3` bedeutet fehlende oder geänderte Zieldateien und `1` einen Fehler, etwa einen
@@ -272,7 +276,7 @@ bestätigter WAL-Daten gelesen und anhand des logischen SQL-Inhalts verglichen.
 `recovery-sync` schreibt ausschließlich geänderte Dateien vom laufenden System
 auf den Stick, niemals in Gegenrichtung. Alle Quellen und Ziele werden vor dem
 ersten Schreibzugriff geprüft. Einzelne Dateien werden atomar mit Modus `0600`
-ersetzt; die drei Dateien bilden keine gemeinsame Transaktion. Bei einem Fehler
+ersetzt; die Dateien bilden keine gemeinsame Transaktion. Bei einem Fehler
 kann der Abgleich erneut ausgeführt werden. Währenddessen sollten keine
 WireGuard-Clients bearbeitet werden, damit Konfiguration und Datenbank denselben
 fachlichen Stand abbilden. Vaultwarden-Backups verbleiben bei `vwctl`.
@@ -287,3 +291,35 @@ private WireGuard-Schlüssel und ist entsprechend geschützt aufzubewahren.
 Die vorhandene Installer-Recovery bleibt unverändert: wg-easy-Clients werden
 nach einem Neuaufbau weiterhin neu erstellt. Die zusätzliche WireGuard-Sicherung
 ist derzeit für einen gezielten manuellen Restore bestimmt.
+
+### Verlorenen Recovery-Stick ersetzen
+
+Im Menü **6) Neuen Recovery-Stick erstellen** wählen oder direkt
+`infractl recovery-create` aufrufen. Einen leeren USB-Stick anschließen und
+gegebenenfalls vorher aushängen. Der Assistent zeigt geeignete USB-Laufwerke
+mit Gerätepfad, Größe, Modell und Seriennummer. Systemlaufwerke, eingehängte
+Laufwerke, aktive Swap-Geräte, schreibgeschützte Medien und komplexe
+LVM-/RAID-/verschlüsselte Geräte werden ausgeschlossen.
+
+Die Erstellung ist nur möglich, wenn kein Medium mit dem Label `INFRA-RECOVERY`
+angeschlossen ist. Alle elf benötigten lokalen Quelldateien werden vorab geprüft
+und zwischengespeichert. Fehlt eine Datei, bleibt der Stick unverändert.
+Nach der Auswahl muss zum Beispiel exakt `LÖSCHEN /dev/sdb` eingegeben werden.
+Enter, eine abweichende Eingabe oder ein Abbruch führen nicht zur Formatierung.
+**Nach der Bestätigung werden sämtliche vorhandenen Partitionen und Dateien auf
+dem gewählten Laufwerk gelöscht.** Der Assistent prüft Geräteidentität und
+Mountzustand unmittelbar vor dem Löschen und erneut vor dem Formatieren.
+
+Der gesamte Stick erhält ein ext4-Dateisystem mit dem Label `INFRA-RECOVERY`;
+eine separate Partitionstabelle wird nicht benötigt. Anschließend werden alle
+oben aufgeführten Artefakte sowie eine `README.txt` mit Restore-Hinweisen
+kopiert. Private Dateien erhalten Modus `0600`. Selbst erstellte temporäre
+Mounts werden anschließend ausgehängt; bereits vorhandene Mounts gehören
+weiterhin dem aufrufenden System.
+
+Der Assistent benötigt ein interaktives Terminal und bietet keinen automatischen
+Bestätigungsparameter. Er installiert keine Daten auf dem laufenden Nova zurück.
+Schlägt das Befüllen nach erfolgreicher Formatierung fehl, meldet er einen Fehler;
+`infractl recovery-sync` kann die fehlenden Artefakte anschließend ergänzen.
+Ein physischer Test mit einem entbehrlichen USB-Stick bleibt vor produktiver
+Verwendung erforderlich.

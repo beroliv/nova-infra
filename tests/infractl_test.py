@@ -4,6 +4,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -45,6 +46,9 @@ class SyncTests(unittest.TestCase):
         self.artifacts = ((self.yaml, 'backup/adguard/AdGuardHome.yaml', False),
                           (self.conf, 'backup/wg-easy/wg0.conf', False),
                           (self.db, 'backup/wg-easy/wg-easy.db', True))
+        extra = patch.object(ctl, 'BOOTSTRAP_ARTIFACTS', ())
+        extra.start()
+        self.addCleanup(extra.stop)
         self.override = patch.object(ctl, 'ARTIFACTS', self.artifacts)
         self.override.start()
         self.addCleanup(self.override.stop)
@@ -205,6 +209,167 @@ class CommandTests(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         ctl.main()
                     elevate.assert_called_once_with('sudo', ['sudo', '--', str(SCRIPT), 'recovery-check'])
+
+
+class CreationTests(unittest.TestCase):
+    def disk(self, **changes):
+        disk = {'name': '/dev/sdz', 'type': 'disk', 'tran': 'usb', 'ro': False,
+                'size': 1024 ** 3, 'model': 'Test stick', 'serial': 'test-123',
+                'wwn': None, 'maj:min': '8:240', 'mountpoints': [None],
+                'fstype': None, 'label': None, 'uuid': None,
+                'children': [{'name': '/dev/sdz1', 'type': 'part', 'ro': False,
+                              'mountpoints': [None], 'fstype': 'vfat'}]}
+        disk.update(changes)
+        return disk
+
+    def test_system_readonly_non_usb_swap_and_stacked_devices_excluded(self):
+        self.assertTrue(ctl.eligible_disk(self.disk()))
+        for changes in ({'tran': 'sata'}, {'ro': True}, {'type': 'part'},
+                        {'mountpoints': ['/']}, {'size': 0}, {'fstype': 'swap'},
+                        {'children': [{'type': 'part', 'ro': False, 'mountpoints': ['/boot']}]},
+                        {'children': [{'type': 'part', 'ro': False, 'mountpoints': ['[SWAP]']}]},
+                        {'children': [{'type': 'crypt', 'ro': False, 'mountpoints': [None]}]}):
+            with self.subTest(changes=changes):
+                self.assertFalse(ctl.eligible_disk(self.disk(**changes)))
+
+    def test_revalidation_rejects_replaced_busy_or_nonblock_device(self):
+        selected = self.disk()
+        for current in ([], [self.disk(serial='different')], [self.disk(mountpoints=['/media/usb'])]):
+            with patch.object(ctl, 'disk_inventory', return_value=current):
+                with self.assertRaises(ctl.RecoveryError):
+                    ctl.validate_selected_disk(selected)
+        with patch.object(ctl, 'disk_inventory', return_value=[selected]):
+            with patch.object(ctl.os, 'stat') as device_stat:
+                device_stat.return_value.st_mode = 0o100600  # regular file
+                with self.assertRaises(ctl.RecoveryError):
+                    ctl.validate_selected_disk(selected)
+                device_stat.return_value.st_mode = 0o060600  # block device
+                device_stat.return_value.st_rdev = os.makedev(8, 240)
+                ctl.validate_selected_disk(selected)
+
+    def test_existing_recovery_label_rejected(self):
+        result = subprocess.CompletedProcess([], 0, '/dev/sdz\n', '')
+        with patch.object(ctl.subprocess, 'run', return_value=result):
+            with self.assertRaises(ctl.RecoveryError):
+                ctl.require_no_recovery()
+
+    def test_noninteractive_creation_rejected(self):
+        with patch.object(ctl.sys.stdin, 'isatty', return_value=False):
+            with patch.object(ctl, 'run') as run:
+                with self.assertRaises(ctl.RecoveryError):
+                    ctl.create_recovery()
+                run.assert_not_called()
+
+    def creation(self, answers, fail_prepare=False, fail_revalidation=False, fail_format=False, fail_after_wipe=False):
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory) / 'staging'
+            root = Path(directory) / 'stick'
+            stage.mkdir()
+            root.mkdir()
+            source = stage / 'payload'
+            source.write_bytes(b'test secret')
+            sources = [(source, 'secrets/secrets.env', False)]
+            # Every block-device command is mocked; no real disk is accessed.
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(ctl.sys.stdin, 'isatty', return_value=True))
+                stack.enter_context(patch.object(ctl.shutil, 'which', return_value='/mock/tool'))
+                stack.enter_context(patch.object(ctl, 'recovery_lock', return_value=contextlib.nullcontext()))
+                stack.enter_context(patch.object(ctl, 'require_no_recovery'))
+                stack.enter_context(patch.object(ctl, 'disk_inventory', return_value=[self.disk()]))
+                stack.enter_context(patch.object(ctl.tempfile, 'TemporaryDirectory',
+                                                 return_value=contextlib.nullcontext(str(stage))))
+                prepare = stack.enter_context(patch.object(ctl, 'prepare_sources', return_value=sources))
+                if fail_prepare:
+                    prepare.side_effect = ctl.RecoveryError('Missing local artifact')
+                validate = stack.enter_context(patch.object(ctl, 'validate_selected_disk'))
+                if fail_revalidation:
+                    validate.side_effect = ctl.RecoveryError('Drive changed')
+                elif fail_after_wipe:
+                    validate.side_effect = [None, ctl.RecoveryError('Drive changed')]
+                medium = stack.enter_context(patch.object(ctl, 'recovery_medium',
+                                                 return_value=contextlib.nullcontext(root)))
+                run = stack.enter_context(patch.object(ctl, 'run'))
+                if fail_format:
+                    run.side_effect = subprocess.CalledProcessError(1, 'wipefs')
+                stack.enter_context(patch('builtins.input', side_effect=answers))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                if fail_prepare or fail_revalidation or fail_after_wipe:
+                    with self.assertRaises(ctl.RecoveryError):
+                        ctl.create_recovery()
+                elif fail_format:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        ctl.create_recovery()
+                else:
+                    self.assertEqual(ctl.create_recovery(), 0)
+                return run.call_args_list, medium.call_args_list, (root / 'secrets/secrets.env').exists()
+
+    def test_cancel_wrong_confirmation_or_eof_never_formats(self):
+        for answers in ([''], ['1', ''], ['1', 'yes'], ['1', 'LÖSCHEN /dev/sda'], ['1', EOFError()]):
+            with self.subTest(answers=answers):
+                commands, mounts, written = self.creation(answers)
+                self.assertEqual(commands, [])
+                self.assertEqual(mounts, [])
+                self.assertFalse(written)
+
+    def test_missing_source_or_drive_change_prevents_format(self):
+        for failures in ({'fail_prepare': True}, {'fail_revalidation': True}):
+            commands, mounts, written = self.creation(['1', 'LÖSCHEN /dev/sdz'], **failures)
+            self.assertEqual(commands, [])
+            self.assertEqual(mounts, [])
+            self.assertFalse(written)
+
+    def test_exact_confirmation_formats_selected_disk_and_populates(self):
+        commands, mounts, written = self.creation(['1', 'LÖSCHEN /dev/sdz'])
+        self.assertEqual([call.args for call in commands],
+                         [('wipefs', '--all', '--', '/dev/sdz'),
+                          ('mkfs.ext4', '-F', '-L', 'INFRA-RECOVERY', '/dev/sdz')])
+        self.assertEqual(mounts[0].args, (True, '/dev/sdz'))
+        self.assertTrue(written)
+
+    def test_formatter_failure_never_mounts_or_copies(self):
+        commands, mounts, written = self.creation(['1', 'LÖSCHEN /dev/sdz'], fail_format=True)
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(mounts, [])
+        self.assertFalse(written)
+
+    def test_mount_or_device_change_after_wipe_prevents_mkfs(self):
+        commands, mounts, written = self.creation(['1', 'LÖSCHEN /dev/sdz'], fail_after_wipe=True)
+        self.assertEqual([call.args for call in commands], [('wipefs', '--all', '--', '/dev/sdz')])
+        self.assertEqual(mounts, [])
+        self.assertFalse(written)
+
+    def test_creation_mount_rejects_label_on_different_device(self):
+        result = subprocess.CompletedProcess([], 0, '/dev/sda\n', '')
+        with patch.object(ctl.subprocess, 'run', return_value=result):
+            with patch.object(ctl, 'run') as run:
+                with self.assertRaises(ctl.RecoveryError):
+                    with ctl.recovery_medium(True, '/dev/sdz'):
+                        self.fail('another drive yielded')
+                run.assert_not_called()
+
+    def test_creation_payload_matches_installer_restore_paths(self):
+        expected = {'secrets/secrets.env',
+                    'backup/syncthing/config.xml', 'backup/syncthing/cert.pem', 'backup/syncthing/key.pem',
+                    *(f'backup/caddy/pki/authorities/local/{name}' for name in
+                      ('root.crt', 'root.key', 'intermediate.crt', 'intermediate.key'))}
+        self.assertEqual({item[1] for item in ctl.BOOTSTRAP_ARTIFACTS}, expected)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            stage = base / 'stage'
+            root = base / 'stick'
+            stage.mkdir()
+            root.mkdir()
+            artifacts = []
+            for index, relative in enumerate(expected):
+                source = base / str(index)
+                source.write_text(f'private-data-{index}')
+                artifacts.append((source, relative, False))
+            with contextlib.redirect_stdout(io.StringIO()):
+                prepared = ctl.prepare_sources(stage, artifacts)
+                ctl.sync_prepared(root, prepared, True)
+            for source, relative, _ in artifacts:
+                self.assertEqual((root / relative).read_bytes(), source.read_bytes())
+                self.assertEqual((root / relative).stat().st_mode & 0o777, 0o600)
 
 
 class InstallerTests(unittest.TestCase):

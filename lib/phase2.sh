@@ -7,6 +7,7 @@ readonly -a NOVA_PHASE2_BASE_PACKAGES=(
   "bind9-dnsutils"
   "ca-certificates"
   "curl"
+  "e2fsprogs"
   "git"
   "gnupg"
   "iproute2"
@@ -20,6 +21,7 @@ readonly -a NOVA_PHASE2_BASE_PACKAGES=(
   "sudo"
   "unattended-upgrades"
   "unzip"
+  "util-linux"
   "wireguard-tools"
   "xz-utils"
 )
@@ -327,7 +329,7 @@ nova_phase2_verify_packages() {
 nova_phase2_verify_commands() {
   local command_name
   local missing=0
-  local -a commands=(curl dig git gpg ip jq nft ping rsync ss sudo sysctl unzip wg xz)
+  local -a commands=(curl dig git gpg ip jq lsblk mkfs.ext4 nft ping python3 rsync ss sudo sysctl unzip wg wipefs xz)
 
   for command_name in "${commands[@]}"; do
     if ! command -v "$command_name" >/dev/null 2>&1; then

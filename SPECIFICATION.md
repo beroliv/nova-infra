@@ -1400,7 +1400,17 @@ INFRA-RECOVERY (filesystem label)
 └── README.txt
 ```
 
-Die interne Struktur von `/backup/` wird erst festgelegt, wenn konkrete kleine
+`infractl recovery-create` kann auf einem bestätigten, unbenutzten USB-Laufwerk
+mit ext4 und dem Label `INFRA-RECOVERY` ein Ersatzmedium erstellen. Es prüft
+vorher alle lokalen Quellen und kopiert Secrets, AdGuard-YAML, die drei
+Syncthing-Dateien, die vollständige Caddy-Authority sowie `wg0.conf` und
+`wg-easy.db` nach den dokumentierten Recovery-Pfaden. Die WireGuard-Dateien
+unter `backup/wg-easy/` bleiben für einen manuellen Restore bestimmt.
+`recovery-check` und `recovery-sync` berücksichtigen alle elf Artefakte.
+Die Formatierung erfordert eine interaktive Bestätigung mit dem vollständigen
+Gerätenamen; eingehängte Laufwerke und Systemlaufwerke werden ausgeschlossen.
+
+Weitere Bereiche unter `/backup/` werden erst festgelegt, wenn konkrete kleine
 Recovery-Artefakte ausgewählt wurden. Reproduzierbare Konfigurationen und Code
 gehören nicht auf das Recovery-Medium, sondern in Git. Eine gegebenenfalls dort
 gesicherte Syncthing-`config.xml` gilt wegen ihrer gerätebezogenen Identitätsdaten

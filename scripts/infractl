@@ -7,6 +7,8 @@ import fcntl
 import hashlib
 import json
 import os
+import re
+import stat
 from pathlib import Path
 import shutil
 import sqlite3
@@ -20,6 +22,16 @@ ARTIFACTS = (
     (Path('/opt/adguard/conf/AdGuardHome.yaml'), 'backup/adguard/AdGuardHome.yaml', False),
     (Path('/opt/wg-easy/data/wg0.conf'), 'backup/wg-easy/wg0.conf', False),
     (Path('/opt/wg-easy/data/wg-easy.db'), 'backup/wg-easy/wg-easy.db', True),
+)
+
+# Required to recreate the artifacts consumed by installer phases 1, 5 and 8.
+BOOTSTRAP_ARTIFACTS = (
+    (Path('/opt/nova-bootstrap/secrets.env'), 'secrets/secrets.env', False),
+    *((Path('/home/admin/.local/state/syncthing') / name,
+       'backup/syncthing/' + name, False) for name in ('config.xml', 'cert.pem', 'key.pem')),
+    *((Path('/opt/vaultwarden/data/caddy/data/caddy/pki/authorities/local') / name,
+       'backup/caddy/pki/authorities/local/' + name, False)
+      for name in ('root.crt', 'root.key', 'intermediate.crt', 'intermediate.key')),
 )
 
 
@@ -42,7 +54,7 @@ def safe_path(path):
 
 
 @contextmanager
-def recovery_medium(write=False):
+def recovery_medium(write=False, expected_device=None):
     result = subprocess.run(['blkid', '-t', f'LABEL={LABEL}', '-o', 'device'],
                             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode not in (0, 2):
@@ -53,6 +65,8 @@ def recovery_medium(write=False):
     if len(devices) != 1:
         raise RecoveryError('Multiple INFRA-RECOVERY devices; refusing ambiguous media.')
     device = devices[0]
+    if expected_device is not None and Path(device).resolve() != Path(expected_device).resolve():
+        raise RecoveryError('Recovery label is on another device; refusing to write.')
     uuid = run('blkid', '-s', 'UUID', '-o', 'value', '--', device)
     if not uuid or run('blkid', '-s', 'TYPE', '-o', 'value', '--', device) != 'ext4':
         raise RecoveryError('Recovery medium must be ext4 with a UUID.')
@@ -142,10 +156,9 @@ def validate_target(root, target):
         raise RecoveryError('Recovery artifact crosses a filesystem boundary.')
 
 
-def sync_artifacts(root, staging, write=False):
+def prepare_sources(staging, artifacts):
     prepared = []
-    # Prepare every source before changing any recovery file.
-    for index, (source, relative, database) in enumerate(ARTIFACTS):
+    for index, (source, relative, database) in enumerate(artifacts):
         safe_path(source)
         if not source.is_file() or source.stat().st_size == 0:
             raise RecoveryError(f'Missing or empty local artifact: {source}. No sync performed.')
@@ -154,6 +167,14 @@ def sync_artifacts(root, staging, write=False):
             sqlite_snapshot(source, staged)
         else:
             shutil.copyfile(source, staged)
+        prepared.append((staged, relative, database))
+    return prepared
+
+
+def sync_prepared(root, sources, write=False):
+    prepared = []
+    # Validate every destination before changing any recovery file.
+    for staged, relative, database in sources:
         target = root / relative
         validate_target(root, target)
         if database and any(Path(str(target) + suffix).exists() or
@@ -192,19 +213,144 @@ def sync_artifacts(root, staging, write=False):
     return 3 if stale and not write else 0
 
 
-def recovery(write=False):
-    # Serialize check/sync, including mount ownership and target replacement.
+def sync_artifacts(root, staging, write=False):
+    return sync_prepared(root, prepare_sources(staging, (*ARTIFACTS, *BOOTSTRAP_ARTIFACTS)), write)
+
+
+@contextmanager
+def recovery_lock():
+    # Serialize creation/check/sync, including mount ownership and replacement.
     descriptor = os.open('/run/infractl-recovery.lock',
                          os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def recovery(write=False):
+    with recovery_lock():
         with recovery_medium(write) as root:
             with tempfile.TemporaryDirectory(prefix='infractl-snapshot.', dir='/run') as staging:
                 return sync_artifacts(root, Path(staging), write)
 
 
+def disk_inventory():
+    return json.loads(run('lsblk', '--json', '--bytes', '--paths', '--tree', '--output',
+                          'NAME,TYPE,TRAN,RO,SIZE,MODEL,SERIAL,WWN,MAJ:MIN,MOUNTPOINTS,FSTYPE,LABEL,UUID'))['blockdevices']
+
+
+def disk_nodes(disk):
+    yield disk
+    for child in disk.get('children', []):
+        yield from disk_nodes(child)
+
+
+def eligible_disk(disk):
+    # A USB system disk is excluded by its mounted descendants too.
+    if (disk.get('type') != 'disk' or disk.get('tran') != 'usb' or
+            not re.fullmatch(r'/dev/[a-zA-Z0-9]+', disk.get('name', '')) or
+            int(disk.get('size') or 0) < 64 * 1024 * 1024):
+        return False
+    for node in disk_nodes(disk):
+        if ('mountpoints' not in node or node.get('ro') not in (False, 0) or
+                node.get('type') != ('disk' if node is disk else 'part') or
+                any(node.get('mountpoints') or []) or
+                node.get('fstype') in ('swap', 'LVM2_member', 'linux_raid_member', 'crypto_LUKS')):
+            return False
+    return True
+
+
+def require_no_recovery():
+    result = subprocess.run(['blkid', '-t', f'LABEL={LABEL}', '-o', 'device'],
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode not in (0, 2):
+        raise RecoveryError('Recovery device discovery failed.')
+    if result.stdout.strip():
+        raise RecoveryError('INFRA-RECOVERY already exists; use recovery-sync instead.')
+
+
+def validate_selected_disk(selected, exact=True):
+    current = next((disk for disk in disk_inventory() if disk['name'] == selected['name']), None)
+    identity = ('name', 'maj:min', 'size', 'model', 'serial', 'wwn')
+    if (current is None or not eligible_disk(current) or
+            any(current.get(key) != selected.get(key) for key in identity) or
+            (exact and current != selected)):
+        raise RecoveryError('USB drive changed or became busy; creation cancelled.')
+    device_stat = os.stat(selected['name'], follow_symlinks=False)
+    if (not stat.S_ISBLK(device_stat.st_mode) or
+            f'{os.major(device_stat.st_rdev)}:{os.minor(device_stat.st_rdev)}' != selected['maj:min']):
+        raise RecoveryError('Selected path is not the expected block device.')
+
+
+def create_recovery():
+    if not sys.stdin.isatty():
+        raise RecoveryError('Recovery creation requires an interactive terminal.')
+    for program in ('lsblk', 'wipefs', 'mkfs.ext4', 'blkid', 'findmnt', 'mount', 'umount'):
+        if not shutil.which(program):
+            raise RecoveryError(f'Required command is missing: {program}.')
+    with recovery_lock():
+        require_no_recovery()
+        candidates = [disk for disk in disk_inventory() if eligible_disk(disk)]
+        if not candidates:
+            raise RecoveryError('No unused writable USB drive found. Unmount the empty stick first.')
+        print('\nNeuen Recovery-Stick erstellen – ALLE Daten des gewählten Laufwerks werden gelöscht.\n')
+        for index, disk in enumerate(candidates, 1):
+            # Escape device-supplied strings, including terminal control characters.
+            model = json.dumps(disk.get('model') or 'unbekannt', ensure_ascii=True)
+            serial = json.dumps(disk.get('serial') or disk.get('wwn') or 'unbekannt', ensure_ascii=True)
+            size = int(disk['size']) / (1024 ** 3)
+            print(f'{index}) {disk["name"]} – {size:.1f} GiB – Modell: {model} – Seriennr.: {serial}')
+        try:
+            choice = input('Leeren USB-Stick wählen (Enter = Abbruch): ').strip()
+            if not choice:
+                return 0
+            if not choice.isdecimal() or not 1 <= int(choice) <= len(candidates):
+                raise RecoveryError('Invalid USB drive selection.')
+            selected = candidates[int(choice) - 1]
+            # Prepare a complete payload before any destructive operation.
+            with tempfile.TemporaryDirectory(prefix='infractl-create.', dir='/run') as staging:
+                sources = prepare_sources(Path(staging), (*ARTIFACTS, *BOOTSTRAP_ARTIFACTS))
+                required_size = sum(source.stat().st_size for source, _, _ in sources)
+                if required_size * 2 + 32 * 1024 * 1024 > int(selected['size']):
+                    raise RecoveryError('USB drive is too small for the recovery payload.')
+                readme = Path(staging) / 'README.txt'
+                readme.write_text(
+                    'Nova INFRA-RECOVERY\n\n'
+                    'Dieser Stick enthält private Schlüssel und Secrets. Geschützt aufbewahren.\n'
+                    'Installer-Einstieg auf dem Ersatzsystem:\n'
+                    'curl -fsSL https://raw.githubusercontent.com/beroliv/nova-infra/main/install.sh | sudo bash\n\n'
+                    'Secrets, AdGuard, Syncthing und Caddy-CA werden vom Installer gelesen.\n'
+                    'WireGuard-Dateien unter backup/wg-easy sind nur für manuellen Restore.\n'
+                    'Vaultwarden-Nutzdaten separat mit vwctl sichern und wiederherstellen.\n'
+                    'Aktualisieren: infractl recovery-sync; prüfen: infractl recovery-check.\n',
+                    encoding='utf-8')
+                sources.append((readme, 'README.txt', False))
+                phrase = 'LÖSCHEN ' + selected['name']
+                print(f'\nACHTUNG: {selected["name"]} wird vollständig als ext4 formatiert. '
+                      'Auch vorhandene Partitionen und Dateien werden gelöscht.')
+                if input(f'Zum Bestätigen exakt "{phrase}" eingeben: ') != phrase:
+                    print('Abgebrochen. Es wurde nichts gelöscht.')
+                    return 0
+                require_no_recovery()
+                validate_selected_disk(selected)
+                run('wipefs', '--all', '--', selected['name'])
+                # Recheck identity and mount state after removing the partition table.
+                validate_selected_disk(selected, exact=False)
+                run('mkfs.ext4', '-F', '-L', LABEL, selected['name'])
+                with recovery_medium(True, selected['name']) as root:
+                    sync_prepared(root, sources, True)
+                print('[OK] Recovery-Stick erstellt und befüllt.')
+                print('WireGuard-Restore bleibt manuell; Vaultwarden-Nutzdaten bleiben bei vwctl.')
+                return 0
+        except EOFError:
+            print('\nAbgebrochen. Keine Formatierung ohne Bestätigung.')
+            return 0
+
+
 def execute(command):
     try:
+        if command == 'recovery-create':
+            return create_recovery()
         if command == 'recovery-check':
             return recovery()
         if command == 'recovery-sync':
@@ -222,11 +368,11 @@ def execute(command):
 
 def menu():
     commands = {'1': 'status', '2': 'recovery-check', '3': 'recovery-sync',
-                '4': 'update', '5': 'vaultwarden'}
+                '4': 'update', '5': 'vaultwarden', '6': 'recovery-create'}
     while True:
         print('\nNova Infrastructure\n\n1) Status\n2) Recovery-Stick prüfen\n'
               '3) Geänderte Recovery-Dateien synchronisieren\n4) Docker-Stacks aktualisieren\n'
-              '5) Vaultwarden-Menü\n0) Beenden\n')
+              '5) Vaultwarden-Menü\n6) Neuen Recovery-Stick erstellen\n0) Beenden\n')
         try:
             choice = input('Auswahl: ').strip()
             if choice == '0':
@@ -247,7 +393,7 @@ def menu():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', nargs='?', default='menu',
-                        choices=['menu', 'status', 'recovery-check', 'recovery-sync',
+                        choices=['menu', 'status', 'recovery-check', 'recovery-sync', 'recovery-create',
                                  'update', 'vaultwarden'])
     args = parser.parse_args()
     if os.geteuid() != 0:
